@@ -86,6 +86,7 @@ def test_main(
     buffer: Buffer,
     use_logfmt: bool = False,
     dispatch_use_fp8: bool = True,
+    dispatch_only: bool = False,
     seed: int = 0,
     skip_benchmark: bool = False,
     debug_hash: bool = False,
@@ -199,14 +200,6 @@ def test_main(
                                 (packed_recv_x[0], packed_recv_x[1].contiguous())
                                 if dispatch_use_fp8_case
                                 else packed_recv_x
-                            )
-                            simulated_gemm_x = (
-                                per_token_cast_back(
-                                    packed_recv_x[0].view(-1, hidden),
-                                    packed_recv_x[1].view(-1, hidden // 128),
-                                ).view(packed_recv_x[0].shape)
-                                if dispatch_use_fp8_case
-                                else packed_recv_x.clone()
                             )
                             all_topk_idx = torch.empty(
                                 (num_ranks, num_tokens, num_topk),
@@ -334,6 +327,16 @@ def test_main(
                                     recv_layout_range,
                                     include_in_overall=False,
                                 )
+                            if dispatch_only:
+                                continue
+                            simulated_gemm_x = (
+                                per_token_cast_back(
+                                    packed_recv_x[0].view(-1, hidden),
+                                    packed_recv_x[1].view(-1, hidden // 128),
+                                ).view(packed_recv_x[0].shape)
+                                if dispatch_use_fp8_case
+                                else packed_recv_x.clone()
+                            )
                             # Check combine correctness
                             for zero_copy in (False,) if use_logfmt else (False, True):
                                 if zero_copy:
@@ -405,6 +408,8 @@ def test_main(
             return_recv_hook=return_recv_hook,
         )
         large_gemm_with_hook(hook) if return_recv_hook else None
+        if dispatch_only:
+            return
         combined_x, event, hook = buffer.low_latency_combine(
             simulated_gemm_x,
             topk_idx,
@@ -415,7 +420,12 @@ def test_main(
         )
         large_gemm_with_hook(hook) if return_recv_hook else None
 
-    print("✓ All correctness tests passed!", flush=True)
+    print(
+        "✓ All dispatch correctness tests passed!"
+        if dispatch_only
+        else "✓ All correctness tests passed!",
+        flush=True,
+    )
 
     if skip_benchmark:
         return (hash_value, hash_details) if debug_hash else hash_value
@@ -429,19 +439,52 @@ def test_main(
         num_dispatch_comm_bytes += (
             num_fp8_bytes if dispatch_use_fp8 else num_bf16_bytes
         ) * num_selections
-        num_combine_comm_bytes += (
-            num_logfmt10_bytes if use_logfmt else num_bf16_bytes
-        ) * num_selections
+        if not dispatch_only:
+            num_combine_comm_bytes += (
+                num_logfmt10_bytes if use_logfmt else num_bf16_bytes
+            ) * num_selections
 
-    # Dispatch + combine testing
+    # End-to-end testing
     avg_t, min_t, max_t = bench(partial(test_func, return_recv_hook=False))
-    print(
-        f"[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, "
-        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
-        flush=True,
-    )
+    if dispatch_only:
+        print(
+            f"[rank {rank}] Dispatch-only bandwidth: {num_dispatch_comm_bytes / 1e9 / avg_t:.2f} GB/s, "
+            f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
+            flush=True,
+        )
+    else:
+        print(
+            f"[rank {rank}] Dispatch + combine bandwidth: {(num_dispatch_comm_bytes + num_combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, "
+            f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
+            flush=True,
+        )
     # Separate profiling
     for return_recv_hook in (False, True):
+        if dispatch_only:
+            dispatch_t = bench_kineto(
+                partial(test_func, return_recv_hook=return_recv_hook),
+                kernel_names="dispatch",
+                barrier_comm_profiling=True,
+                suppress_kineto_output=True,
+                num_kernels_per_period=2 if return_recv_hook else 1,
+            )
+            if dispatch_t == 0 or (
+                isinstance(dispatch_t, list) and any(t == 0 for t in dispatch_t)
+            ):
+                continue
+            if not return_recv_hook:
+                print(
+                    f"[rank {rank}] Dispatch kernel bandwidth: {num_dispatch_comm_bytes / 1e9 / dispatch_t:.2f} GB/s, "
+                    f"avg_t={dispatch_t * 1e6:.2f} us",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[rank {rank}] Dispatch send/recv time: {dispatch_t[0] * 1e6:.2f} + {dispatch_t[1] * 1e6:.2f} us",
+                    flush=True,
+                )
+            continue
+
         dispatch_t, combine_t = bench_kineto(
             partial(test_func, return_recv_hook=return_recv_hook),
             kernel_names=("dispatch", "combine"),
@@ -505,6 +548,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             buffer,
             use_logfmt=args.use_logfmt,
             dispatch_use_fp8=args.dispatch_use_fp8,
+            dispatch_only=args.dispatch_only,
             seed=seed,
             skip_benchmark=args.pressure_test_mode == 1,
             debug_hash=args.debug_hash,
@@ -533,6 +577,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 buffer,
                 use_logfmt=args.use_logfmt,
                 dispatch_use_fp8=args.dispatch_use_fp8,
+                dispatch_only=args.dispatch_only,
                 seed=seed,
                 skip_benchmark=args.pressure_test_mode == 1,
                 debug_hash=args.debug_hash,
@@ -620,6 +665,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--use-logfmt", action="store_true", help="Whether to test LogFMT combine"
+    )
+    parser.add_argument(
+        "--dispatch-only",
+        action="store_true",
+        help="Run dispatch correctness and benchmarks without launching combine kernels",
     )
     parser.add_argument(
         "--dispatch-use-fp8",

@@ -11,7 +11,7 @@ This guide runs the UCCL-EP low-latency dispatch benchmark with:
 - 128 input tokens per rank.
 - Hidden size 7168.
 - Top-8 routing.
-- FP8 dispatch and BF16 combine.
+- FP8 dispatch without running combine.
 
 ## 1. Force the CX-7 path for local ranks
 
@@ -83,6 +83,7 @@ torchrun --standalone --nproc_per_node=4 \
   --hidden=7168 \
   --num-topk=8 \
   --num-experts=256 \
+  --dispatch-only \
   --disable-ll-nvlink
 ```
 
@@ -94,9 +95,9 @@ EP64 means 64 local experts on every rank:
 
 FP8 dispatch is enabled by default. Use `--no-dispatch-use-fp8` for BF16.
 
-The benchmark first validates correctness and then reports combined and
-separate dispatch/combine results. Use the separate dispatch `avg_t` value for
-dispatch latency.
+`--dispatch-only` validates dispatch correctness and reports dispatch-only
+end-to-end and kernel timing. It does not launch the low-latency combine
+kernels.
 
 ## 5. Tune proxy threads, channels, and QPs
 
