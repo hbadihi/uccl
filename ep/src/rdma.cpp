@@ -1065,7 +1065,7 @@ void create_per_thread_qp(ProxyCtx& S, void* gpu_buffer, size_t size,
 
   if (use_normal_mode) {
     size_t const rings_to_create =
-        std::min(num_rings, (size_t)kChannelPerProxy);
+        std::min(num_rings, static_cast<size_t>(kMaxChannelPerProxy));
     S.data_qps_by_channel.resize(rings_to_create);
     for (size_t r = 0; r < rings_to_create; ++r) {
 #ifdef EFA
@@ -1084,7 +1084,7 @@ void create_per_thread_qp(ProxyCtx& S, void* gpu_buffer, size_t size,
     for (uint32_t r = 0; r < local_info->num_rings; ++r) {
       local_info->data_qp_num[r] = S.data_qps_by_channel[r]->qp_num;
     }
-    for (uint32_t r = local_info->num_rings; r < kChannelPerProxy; ++r) {
+    for (uint32_t r = local_info->num_rings; r < kMaxChannelPerProxy; ++r) {
       local_info->data_qp_num[r] = 0;
     }
   }
@@ -1224,7 +1224,8 @@ void modify_qp_to_rtr(ProxyCtx& S, RDMAConnectionInfo* remote,
   if (use_normal_mode) {
     S.dst_data_qpn_by_ring.clear();
     uint32_t const remote_rings =
-        std::min(remote->num_rings, (uint32_t)kChannelPerProxy);
+        std::min(remote->num_rings,
+                 static_cast<uint32_t>(kMaxChannelPerProxy));
     S.dst_data_qpn_by_ring.reserve(remote_rings);
     for (uint32_t r = 0; r < remote_rings; ++r) {
       S.dst_data_qpn_by_ring.push_back(remote->data_qp_num[r]);
@@ -1399,11 +1400,12 @@ void modify_qp_to_rts(ProxyCtx& S, RDMAConnectionInfo* local_info) {
   printf("ACK-QP modified to RTS state\n");
 }
 
-void post_receive_buffer_for_imm_on_qp(ProxyCtx& S, ibv_qp* qp) {
+void post_receive_buffer_for_imm_on_qp(ProxyCtx& S, ibv_qp* qp,
+                                       int num_proxy_threads) {
   std::vector<ibv_recv_wr> wrs(kMaxOutstandingRecvs);
   std::vector<ibv_sge> sges(kMaxOutstandingRecvs);
   for (size_t i = 0; i < kMaxOutstandingRecvs; ++i) {
-    size_t offset = (i < kNumProxyThs) ? i : (i % kNumProxyThs);
+    size_t offset = i % static_cast<size_t>(num_proxy_threads);
     uintptr_t recv_addr = (uintptr_t)S.mr->addr + offset * kObjectSize;
 #ifdef USE_DMABUF
     uint32_t lkey = S.lkey_for(recv_addr);
@@ -1423,10 +1425,11 @@ void post_receive_buffer_for_imm_on_qp(ProxyCtx& S, ibv_qp* qp) {
   }
 }
 
-void post_receive_buffer_for_imm(ProxyCtx& S) {
-  post_receive_buffer_for_imm_on_qp(S, S.qp);  // main QP
+void post_receive_buffer_for_imm(ProxyCtx& S, int num_proxy_threads) {
+  post_receive_buffer_for_imm_on_qp(S, S.qp,
+                                    num_proxy_threads);  // main QP
   for (auto* q : S.data_qps_by_channel) {
-    post_receive_buffer_for_imm_on_qp(S, q);  // per-ring QPs
+    post_receive_buffer_for_imm_on_qp(S, q, num_proxy_threads);  // per-ring QPs
   }
 }
 

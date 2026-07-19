@@ -196,6 +196,7 @@ def get_cpu_proxies_meta(proxies, rank, scratch_ptr, scratch_bytes, num_ranks, g
         "nbytes": int(scratch_bytes),
         "ip": my_ip,
         "listen_ports": [proxy.get_listen_port() for proxy in proxies],
+        "channels_per_proxy": proxies[0].channels_per_proxy,
     }
     all_meta = [None] * num_ranks
     # Use current device or fallback to LOCAL_RANK or 0
@@ -595,7 +596,18 @@ def initialize_uccl(
     use_normal_mode=False,
     rdma_buffer_is_host_allocated=False,
     allow_same_ip_rdma=False,
+    num_proxy_threads: Optional[int] = None,
+    channels_per_proxy: Optional[int] = None,
 ):
+    if num_proxy_threads is None:
+        num_proxy_threads = ep.get_num_proxy_threads()
+    if channels_per_proxy is None:
+        channels_per_proxy = ep.get_channels_per_proxy()
+    if num_proxy_threads not in (1, 2, 4, 8, 16):
+        raise ValueError("num_proxy_threads must be one of: 1, 2, 4, 8, 16")
+    if channels_per_proxy not in (2, 4, 8, 16):
+        raise ValueError("channels_per_proxy must be one of: 2, 4, 8, 16")
+
     # Only sweep barriers belonging to OUR mode so we don't stomp on a
     # coexisting Buffer of the other mode in the same process. The C++
     # shm name format is `/uccl_barrier_<ip>_uid<uid>_<ht|ll>_th<idx>`,
@@ -625,7 +637,7 @@ def initialize_uccl(
 
     proxies = []
 
-    for i in range(ep.get_num_proxy_threads()):
+    for i in range(num_proxy_threads):
         proxy = ep.Proxy(
             thread_idx=i,
             gpu_buffer_addr=scratch_ptr,
@@ -643,6 +655,8 @@ def initialize_uccl(
             device_index=local_rank,
             nic_local_rank=nic_local_rank,
             allow_same_ip_rdma=allow_same_ip_rdma,
+            num_proxy_threads=num_proxy_threads,
+            channels_per_proxy=channels_per_proxy,
         )
         proxies.append(proxy)
 
@@ -650,6 +664,15 @@ def initialize_uccl(
         proxies, rank, scratch_ptr, scratch_nbytes, num_ranks, group
     )
     peers_meta_list = [rank2meta[r] for r in range(num_ranks)]
+    if any(
+        len(meta["listen_ports"]) != num_proxy_threads for meta in peers_meta_list
+    ):
+        raise RuntimeError("All ranks must use the same number of proxy threads")
+    if any(
+        meta["channels_per_proxy"] != channels_per_proxy
+        for meta in peers_meta_list
+    ):
+        raise RuntimeError("All ranks must use the same channels per proxy")
 
     if not is_intranode:
         for proxy in proxies:

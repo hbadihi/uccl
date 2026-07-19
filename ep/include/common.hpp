@@ -65,8 +65,11 @@ static constexpr int kMaxMRChunks = 128;
 // imm for reordering buffer sequence tracking.
 #define kMaxInflightLowLatency 32
 #define kMaxInflightNormal 8
+// Runtime-selectable proxy topology defaults and fixed storage bounds.
 #define kChannelPerProxy 8
 #define kNumProxyThs 4
+#define kMaxChannelPerProxy 16
+#define kMaxNumProxyThs 16
 // NCCL EFA plugin default: 8 MB mimicing (512KB*16)
 // NCCL IB net.cc default: 2 MB (128KB*16)
 #define kMaxInflightBytes SIZE_MAX
@@ -83,7 +86,7 @@ static constexpr int kMaxMRChunks = 128;
 // TODO(MaoZiming): I tried to fit more bits, but this eats into offset and
 // values.
 #define kReorderingBufferSize 16  // Right now only 4 bits.
-#define kRemoteBufferSize (kBatchSize * kNumProxyThs * kObjectSize * 100)
+#define kRemoteBufferSize (kBatchSize * kMaxNumProxyThs * kObjectSize * 100)
 #define MAIN_THREAD_CPU_IDX 31
 #ifndef MAX_NUM_GPUS
 #define MAX_NUM_GPUS 8

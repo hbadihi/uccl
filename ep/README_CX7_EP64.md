@@ -83,6 +83,8 @@ torchrun --standalone --nproc_per_node=4 \
   --hidden=7168 \
   --num-topk=8 \
   --num-experts=256 \
+  --num-proxy-threads=4 \
+  --channels-per-proxy=8 \
   --dispatch-only \
   --disable-ll-nvlink
 ```
@@ -101,12 +103,12 @@ kernels.
 
 ## 5. Tune proxy threads, channels, and QPs
 
-The proxy defaults are compile-time constants in `ep/include/common.hpp`:
+Use `--num-proxy-threads` and `--channels-per-proxy` to tune the proxy topology
+at runtime. The defaults are four proxy threads and eight channels per proxy.
+Supported values are:
 
-```cpp
-#define kChannelPerProxy 8
-#define kNumProxyThs 4
-```
+- `--num-proxy-threads`: 1, 2, 4, 8, or 16.
+- `--channels-per-proxy`: 2, 4, 8, or 16.
 
 The defaults provide, per GPU rank:
 
@@ -117,30 +119,38 @@ The defaults provide, per GPU rank:
 
 All channels owned by one proxy share that proxy's main data QP. Therefore:
 
-- Increasing `kChannelPerProxy` increases submission queues, not QPs.
-- Increasing `kNumProxyThs` increases CPU threads, total channels, and main
-  data QPs together.
+- Increasing `--channels-per-proxy` increases submission queues, not QPs.
+- Increasing `--num-proxy-threads` increases CPU threads, total channels, and
+  main data QPs together.
 - `num_qps_per_rank` in `ep/bench/buffer.py` does not configure UCCL QPs.
 
-To test another configuration:
-
-1. Change `kChannelPerProxy` and `kNumProxyThs`.
-2. Clean, rebuild, and reinstall UCCL-EP.
-3. Rerun the benchmark.
-4. Verify proxy logs and CX-7 counters again.
+Change the two flags between benchmark invocations; no rebuild is required.
+For a full sweep, run the section 4 command for each pair:
 
 ```bash
-cd "$UCCL_ROOT/ep"
-python setup.py clean
-python setup.py install
+for num_proxy_threads in 1 2 4 8 16; do
+  for channels_per_proxy in 2 4 8 16; do
+    torchrun --standalone --nproc_per_node=4 \
+      bench/test_low_latency.py \
+      --num-tokens=128 \
+      --hidden=7168 \
+      --num-topk=8 \
+      --num-experts=256 \
+      --num-proxy-threads="$num_proxy_threads" \
+      --channels-per-proxy="$channels_per_proxy" \
+      --dispatch-only \
+      --disable-ll-nvlink
+  done
+done
 ```
 
-Provide at least `kNumProxyThs * 4` available CPU cores for four local GPU
+Provide at least `num_proxy_threads * 4` available CPU cores for four local GPU
 ranks. CPU affinity and NUMA placement can materially affect latency.
 
 Suggested channel counts per proxy are 2, 4, 8, and 16. Suggested proxy-thread
-counts are 1, 2, 4, and 8. Change one dimension at a time and treat the default
-configuration of four threads and eight channels per proxy as the reference.
+counts are 1, 2, 4, 8, and 16. Change one dimension at a time and treat the
+default configuration of four threads and eight channels per proxy as the
+reference.
 
 Independent data-QP tuning is not available in the current low-latency
 transport because QP ownership is tied to proxy threads.

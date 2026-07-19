@@ -17,11 +17,26 @@ UcclProxy::UcclProxy(int thread_idx, uintptr_t gpu_buffer_addr,
                      bool use_normal_mode, bool is_intranode,
                      bool gpu_buffer_is_host_allocated, int barrier_local_rank,
                      int device_index, int nic_local_rank,
-                     bool allow_same_ip_rdma)
+                     bool allow_same_ip_rdma, int num_proxy_threads,
+                     int channels_per_proxy)
     : thread_{},
       mode_{Mode::None},
       running_{false},
       is_intranode_{is_intranode} {
+  if (num_proxy_threads != 1 && num_proxy_threads != 2 &&
+      num_proxy_threads != 4 && num_proxy_threads != 8 &&
+      num_proxy_threads != 16) {
+    throw std::invalid_argument(
+        "num_proxy_threads must be one of: 1, 2, 4, 8, 16");
+  }
+  if (channels_per_proxy != 2 && channels_per_proxy != 4 &&
+      channels_per_proxy != 8 && channels_per_proxy != 16) {
+    throw std::invalid_argument(
+        "channels_per_proxy must be one of: 2, 4, 8, 16");
+  }
+  if (thread_idx < 0 || thread_idx >= num_proxy_threads) {
+    throw std::invalid_argument("thread_idx is outside the proxy topology");
+  }
   // EP 8 of internode_ll also need atomic_buffer_ptr
 
   Proxy::Config cfg{};
@@ -30,9 +45,9 @@ UcclProxy::UcclProxy(int thread_idx, uintptr_t gpu_buffer_addr,
   device_index_ = device_index >= 0 ? device_index : local_rank;
   nic_local_rank_ = nic_local_rank >= 0 ? nic_local_rank : local_rank;
 
-  cfg.d2h_queues.reserve(kChannelPerProxy);
-  d2h_queues.resize(kChannelPerProxy);
-  for (size_t i = 0; i < kChannelPerProxy; ++i) {
+  cfg.d2h_queues.reserve(channels_per_proxy);
+  d2h_queues.resize(channels_per_proxy);
+  for (int i = 0; i < channels_per_proxy; ++i) {
 #ifdef USE_MSCCLPP_FIFO_BACKEND
     auto fifo = std::make_unique<mscclpp::Fifo>(kQueueSize);
     uintptr_t addr = reinterpret_cast<uintptr_t>(fifo.get());
@@ -46,6 +61,7 @@ UcclProxy::UcclProxy(int thread_idx, uintptr_t gpu_buffer_addr,
   }
 
   cfg.thread_idx = thread_idx;
+  cfg.num_proxy_threads = num_proxy_threads;
   cfg.gpu_buffer = reinterpret_cast<void*>(gpu_buffer_addr);
   cfg.total_size = total_size;
   cfg.rank = rank;

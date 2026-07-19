@@ -32,7 +32,7 @@ struct PeerMeta {
   uintptr_t ptr;
   size_t nbytes;
   std::string ip;
-  int listen_ports[kNumProxyThs];
+  int listen_ports[kMaxNumProxyThs];
 };
 
 class Proxy {
@@ -42,6 +42,7 @@ class Proxy {
   struct Config {
     std::vector<d2hq::HostD2HHandle> d2h_queues;
     int thread_idx = 0;
+    int num_proxy_threads = kNumProxyThs;
     void* gpu_buffer = nullptr;
     size_t total_size = 0;
     int rank = 0;

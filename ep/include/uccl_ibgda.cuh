@@ -33,12 +33,7 @@ __device__ __forceinline__ void nvshmemi_ibgda_put_nbi_warp(
   // NOTE(MaoZiming): different from the nvshmemi_ibgda_put_nbi_warp in
   // ibgda_device.cuh, we don't do warp-cooperation.
   if (lane_id != 0) return;
-  int thread_idx = (expert_idx % num_d2h_channel_addrs) % kNumProxyThs;
-  int per_thread_d2h_channel_idx =
-      (expert_idx % num_d2h_channel_addrs) / kNumProxyThs;
-  EP_DEVICE_ASSERT(per_thread_d2h_channel_idx < kChannelPerProxy);
-  int d2h_channel_idx =
-      thread_idx * kChannelPerProxy + per_thread_d2h_channel_idx;
+  int d2h_channel_idx = expert_idx % num_d2h_channel_addrs;
   EP_DEVICE_ASSERT(d2h_channel_idx < num_d2h_channel_addrs);
   unsigned long long rptr_val = static_cast<unsigned long long>(req_rptr);
   unsigned long long lptr_val = static_cast<unsigned long long>(req_lptr);
@@ -190,12 +185,7 @@ __device__ __forceinline__ void nvshmemi_ibgda_amo_nonfetch_add(
       if (skip_remote) return;
     }
     rptr -= atomic_base_addr;
-    int thread_idx = (warp_id % num_d2h_channel_addrs) % kNumProxyThs;
-    int per_thread_d2h_channel_idx =
-        (warp_id % num_d2h_channel_addrs) / kNumProxyThs;
-    EP_DEVICE_ASSERT(per_thread_d2h_channel_idx < kChannelPerProxy);
-    int d2h_channel_idx =
-        thread_idx * kChannelPerProxy + per_thread_d2h_channel_idx;
+    int d2h_channel_idx = warp_id % num_d2h_channel_addrs;
     EP_DEVICE_ASSERT(d2h_channel_idx < num_d2h_channel_addrs);
     auto* h = reinterpret_cast<d2hq::D2HHandle*>(
         static_cast<uintptr_t>(d2h_channel_addrs[d2h_channel_idx]));
@@ -321,20 +311,18 @@ __device__ static __forceinline__ void wait_until_cmd_consumed(
 
 __device__ static __forceinline__ void nvshmemi_ibgda_quiet(
     uint64_t const* d2h_channel_addrs, int num_d2h_channel_addrs,
-    int nvl_rank = -1, int label = -1) {
-  EP_DEVICE_ASSERT(
-      num_d2h_channel_addrs % kChannelPerProxy == 0 &&
-      "num_d2h_channel_addrs must be multiple of kChannelPerProxy");
+    int num_proxy_threads, int nvl_rank = -1, int label = -1) {
+  EP_DEVICE_ASSERT(num_proxy_threads > 0 &&
+                   num_proxy_threads <= kMaxNumProxyThs);
+  EP_DEVICE_ASSERT(num_d2h_channel_addrs % num_proxy_threads == 0);
   /* NOTE(MaoZiming): This is sent to all proxy threads. Since each proxy
-   * thread manages kChannelPerProxy ring buffers, we just need to post a quiet
-   * command to one out of the kChannelPerProxy ring buffer per cpu thread. */
-  EP_DEVICE_ASSERT(num_d2h_channel_addrs % kChannelPerProxy == 0);
-  EP_DEVICE_ASSERT(num_d2h_channel_addrs / kChannelPerProxy == kNumProxyThs);
+   * thread manages multiple ring buffers, we just need to post a quiet command
+   * to the first interleaved ring buffer for each CPU thread. */
   // First, atomically commit QUIET to one ring per proxy
-  uint64_t slots[kNumProxyThs];
+  uint64_t slots[kMaxNumProxyThs];
   int num_posted = 0;
-  for (int d2h_channel_idx = 0; d2h_channel_idx < num_d2h_channel_addrs;
-       d2h_channel_idx += kChannelPerProxy) {
+  for (int d2h_channel_idx = 0; d2h_channel_idx < num_proxy_threads;
+       ++d2h_channel_idx) {
     auto* h = reinterpret_cast<d2hq::D2HHandle*>(
         static_cast<uintptr_t>(d2h_channel_addrs[d2h_channel_idx]));
 #ifdef USE_MSCCLPP_FIFO_BACKEND
@@ -366,24 +354,23 @@ __device__ static __forceinline__ void nvshmemi_ibgda_quiet(
   // Then wait for all QUIET commands to complete
   for (int i = 0; i < num_posted; ++i) {
     auto* h = reinterpret_cast<d2hq::D2HHandle*>(
-        static_cast<uintptr_t>(d2h_channel_addrs[i * kChannelPerProxy]));
+        static_cast<uintptr_t>(d2h_channel_addrs[i]));
     wait_until_cmd_consumed(h, slots[i], nvl_rank, CmdType::QUIET);
   }
 }
 
 __forceinline__ __device__ void nvshmem_sync_with_same_gpu_idx(
     uint64_t const* d2h_channel_addrs, int num_d2h_channel_addrs,
-    int nvl_rank = -1, int label = -1) {
-  EP_DEVICE_ASSERT(
-      num_d2h_channel_addrs % kChannelPerProxy == 0 &&
-      "num_d2h_channel_addrs must be multiple of kChannelPerProxy");
-  EP_DEVICE_ASSERT(num_d2h_channel_addrs / kChannelPerProxy == kNumProxyThs);
-  uint64_t slots[kNumProxyThs];
+    int num_proxy_threads, int nvl_rank = -1, int label = -1) {
+  EP_DEVICE_ASSERT(num_proxy_threads > 0 &&
+                   num_proxy_threads <= kMaxNumProxyThs);
+  EP_DEVICE_ASSERT(num_d2h_channel_addrs % num_proxy_threads == 0);
+  uint64_t slots[kMaxNumProxyThs];
   int num_posted = 0;
 
   // First, post one BARRIER command per proxy
-  for (int d2h_channel_idx = 0; d2h_channel_idx < num_d2h_channel_addrs;
-       d2h_channel_idx += kChannelPerProxy) {
+  for (int d2h_channel_idx = 0; d2h_channel_idx < num_proxy_threads;
+       ++d2h_channel_idx) {
     auto* h = reinterpret_cast<d2hq::D2HHandle*>(
         static_cast<uintptr_t>(d2h_channel_addrs[d2h_channel_idx]));
 #ifdef USE_MSCCLPP_FIFO_BACKEND
@@ -414,7 +401,7 @@ __forceinline__ __device__ void nvshmem_sync_with_same_gpu_idx(
   // Then wait for each proxy’s barrier to complete
   for (int i = 0; i < num_posted; ++i) {
     auto* h = reinterpret_cast<d2hq::D2HHandle*>(
-        static_cast<uintptr_t>(d2h_channel_addrs[i * kChannelPerProxy]));
+        static_cast<uintptr_t>(d2h_channel_addrs[i]));
     wait_until_cmd_consumed(h, slots[i], nvl_rank, CmdType::BARRIER, label);
   }
 }

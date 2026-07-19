@@ -112,7 +112,7 @@ __global__ void notify_dispatch(
     int* gbl_channel_prefix_matrix, int* recv_gbl_rank_prefix_sum,
     void* rdma_buffer_ptr, void** buffer_ptrs, int** barrier_signal_ptrs,
     int rank, uint64_t const* d2h_channel_addrs, int num_d2h_channel_addrs,
-    void* atomic_buffer_ptr) {
+    int num_proxy_threads, void* atomic_buffer_ptr) {
   void* original_rdma_buffer_ptr = rdma_buffer_ptr;
   auto sm_id = static_cast<int>(blockIdx.x);
   auto thread_id = static_cast<int>(threadIdx.x),
@@ -136,13 +136,14 @@ __global__ void notify_dispatch(
     // in case of rewriting cleared rdma_buffer
     if (thread_id == WARP_SIZE) {
       uccl::nvshmemi_ibgda_quiet(d2h_channel_addrs, num_d2h_channel_addrs,
-                                 nvl_rank);
+                                 num_proxy_threads, nvl_rank);
     }
     __syncthreads();
 
     if (thread_id == WARP_SIZE) {
       uccl::nvshmem_sync_with_same_gpu_idx(d2h_channel_addrs,
-                                           num_d2h_channel_addrs, nvl_rank);
+                                           num_d2h_channel_addrs,
+                                           num_proxy_threads, nvl_rank);
     }
     barrier_block<NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
 
@@ -223,14 +224,15 @@ __global__ void notify_dispatch(
     // Wait previous operations to be finished
     if (thread_id == WARP_SIZE) {
       uccl::nvshmemi_ibgda_quiet(d2h_channel_addrs, num_d2h_channel_addrs,
-                                 nvl_rank);
+                                 num_proxy_threads, nvl_rank);
     }
     __syncthreads();
 
     // Barrier
     if (thread_id == 0) {
       uccl::nvshmem_sync_with_same_gpu_idx(d2h_channel_addrs,
-                                           num_d2h_channel_addrs, nvl_rank);
+                                           num_d2h_channel_addrs,
+                                           num_proxy_threads, nvl_rank);
     }
     __syncthreads();
 
@@ -342,7 +344,8 @@ __global__ void notify_dispatch(
     // Finally barrier
     if (thread_id == WARP_SIZE)
       uccl::nvshmem_sync_with_same_gpu_idx(d2h_channel_addrs,
-                                           num_d2h_channel_addrs, nvl_rank);
+                                           num_d2h_channel_addrs,
+                                           num_proxy_threads, nvl_rank);
     barrier_block<NUM_MAX_NVL_PEERS>(barrier_signal_ptrs, nvl_rank);
   } else {
     // Calculate meta data
@@ -439,7 +442,8 @@ void notify_dispatch(
     int num_max_nvl_chunked_recv_tokens, int** barrier_signal_ptrs, int rank,
     cudaStream_t stream, int64_t num_rdma_bytes, int64_t num_nvl_bytes,
     bool low_latency_mode, uint64_t const* d2h_channel_addrs,
-    int num_d2h_channel_addrs, void* atomic_buffer_ptr) {
+    int num_d2h_channel_addrs, int num_proxy_threads,
+    void* atomic_buffer_ptr) {
 #define NOTIFY_DISPATCH_LAUNCH_CASE(num_rdma_ranks)                            \
   {                                                                            \
     auto notify_dispatch_func = low_latency_mode                               \
@@ -456,7 +460,8 @@ void notify_dispatch(
                   recv_rdma_rank_prefix_sum, gbl_channel_prefix_matrix,        \
                   recv_gbl_rank_prefix_sum, rdma_buffer_ptr, buffer_ptrs,      \
                   barrier_signal_ptrs, rank, d2h_channel_addrs,                \
-                  num_d2h_channel_addrs, atomic_buffer_ptr);                   \
+                  num_d2h_channel_addrs, num_proxy_threads,                   \
+                  atomic_buffer_ptr);                                         \
   }                                                                            \
   break
 
@@ -1731,7 +1736,7 @@ __global__ void cached_notify(
     int* combined_nvl_head, void* rdma_buffer_ptr, void** buffer_ptrs,
     int** barrier_signal_ptrs, int rank, int num_ranks, bool is_cached_dispatch,
     uint64_t const* d2h_channel_addrs, int num_d2h_channel_addrs,
-    void* atomic_buffer_ptr) {
+    int num_proxy_threads, void* atomic_buffer_ptr) {
   auto sm_id = static_cast<int>(blockIdx.x);
   auto thread_id = static_cast<int>(threadIdx.x);
   auto num_threads = static_cast<int>(blockDim.x);
@@ -1746,13 +1751,14 @@ __global__ void cached_notify(
   if (sm_id == 0) {
     if (thread_id == WARP_SIZE)
       uccl::nvshmemi_ibgda_quiet(d2h_channel_addrs, num_d2h_channel_addrs,
-                                 nvl_rank, 3);
+                                 num_proxy_threads, nvl_rank, 3);
     __syncthreads();
 
     // Barrier for RDMA
     if (thread_id == WARP_SIZE)
       uccl::nvshmem_sync_with_same_gpu_idx(d2h_channel_addrs,
-                                           num_d2h_channel_addrs, nvl_rank);
+                                           num_d2h_channel_addrs,
+                                           num_proxy_threads, nvl_rank);
 
     // Barrier for NVL
     barrier_block<NUM_MAX_NVL_PEERS, true>(barrier_signal_ptrs, nvl_rank);
@@ -1790,7 +1796,8 @@ __global__ void cached_notify(
     // Barrier again
     if (thread_id == WARP_SIZE)
       uccl::nvshmem_sync_with_same_gpu_idx(d2h_channel_addrs,
-                                           num_d2h_channel_addrs, nvl_rank);
+                                           num_d2h_channel_addrs,
+                                           num_proxy_threads, nvl_rank);
 
     barrier_block<NUM_MAX_NVL_PEERS>(barrier_signal_ptrs, nvl_rank);
   } else if (sm_id == 1) {
@@ -1972,7 +1979,7 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx,
                    int64_t num_rdma_bytes, int64_t num_nvl_bytes,
                    bool is_cached_dispatch, bool low_latency_mode,
                    uint64_t const* d2h_channel_addrs, int num_d2h_channel_addrs,
-                   void* atomic_buffer_ptr) {
+                   int num_proxy_threads, void* atomic_buffer_ptr) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
   int const num_threads =
       std::max(128, std::min(WARP_SIZE * num_channels, MAX_NTHREADS));
@@ -2024,7 +2031,8 @@ void cached_notify(int hidden_int4, int num_scales, int num_topk_idx,
                 num_channels, rdma_channel_prefix_matrix, rdma_rank_prefix_sum,
                 combined_nvl_head, rdma_buffer_ptr, buffer_ptrs,
                 barrier_signal_ptrs, rank, num_ranks, is_cached_dispatch,
-                d2h_channel_addrs, num_d2h_channel_addrs, atomic_buffer_ptr);
+                d2h_channel_addrs, num_d2h_channel_addrs, num_proxy_threads,
+                atomic_buffer_ptr);
 }
 
 template <int kNumRanks, bool kMaybeWithBias, typename dtype_t,

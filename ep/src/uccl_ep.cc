@@ -316,21 +316,65 @@ std::tuple<nb::object, bool> allocate_rdma_buffer_dlpack(
 
 }  // namespace
 
-static std::vector<uint64_t> collect_d2h_channel_addrs_for_device(
+struct D2HChannelTopology {
+  std::vector<uint64_t> addrs;
+  int num_proxy_threads;
+  int channels_per_proxy;
+};
+
+static D2HChannelTopology collect_d2h_channel_addrs_for_device(
     int device_index, bool low_latency_mode) {
   std::lock_guard<std::mutex> lk(g_proxies_mu);
   auto it = uccl::g_proxies_by_dev.find({device_index, low_latency_mode});
   EP_HOST_ASSERT(it != uccl::g_proxies_by_dev.end() && !it->second.empty());
 
-  std::vector<uint64_t> all_addrs;
-  // Collect all ring buffer addresses from all proxies
+  int const num_proxy_threads = static_cast<int>(it->second.size());
+  if (num_proxy_threads > kMaxNumProxyThs) {
+    throw std::runtime_error("Registered proxy count exceeds fixed capacity");
+  }
+
+  std::vector<std::vector<uint64_t>> per_proxy_addrs(num_proxy_threads);
+  std::vector<bool> seen_thread_idx(num_proxy_threads, false);
+  int channels_per_proxy = -1;
   for (auto& proxy : it->second) {
-    // Each proxy now manages multiple ring buffers
+    int const configured_threads =
+        nb::cast<int>(proxy.attr("num_proxy_threads"));
+    int const thread_idx = nb::cast<int>(proxy.attr("thread_idx"));
+    int const configured_channels =
+        nb::cast<int>(proxy.attr("channels_per_proxy"));
     auto proxy_addrs =
         nb::cast<std::vector<uint64_t>>(proxy.attr("get_d2h_channel_addrs")());
-    all_addrs.insert(all_addrs.end(), proxy_addrs.begin(), proxy_addrs.end());
+    if (configured_threads != num_proxy_threads || thread_idx < 0 ||
+        thread_idx >= num_proxy_threads || seen_thread_idx[thread_idx]) {
+      throw std::runtime_error("Registered proxies have inconsistent topology");
+    }
+    if (channels_per_proxy == -1) {
+      channels_per_proxy = configured_channels;
+    }
+    if (configured_channels != channels_per_proxy ||
+        static_cast<int>(proxy_addrs.size()) != channels_per_proxy) {
+      throw std::runtime_error(
+          "Registered proxies have inconsistent channel counts");
+    }
+    seen_thread_idx[thread_idx] = true;
+    per_proxy_addrs[thread_idx] = std::move(proxy_addrs);
   }
-  return all_addrs;
+  if (channels_per_proxy <= 0 ||
+      channels_per_proxy > kMaxChannelPerProxy) {
+    throw std::runtime_error("Registered channel count exceeds fixed capacity");
+  }
+
+  D2HChannelTopology topology{
+      {}, num_proxy_threads, channels_per_proxy};
+  topology.addrs.reserve(num_proxy_threads * channels_per_proxy);
+  // Interleave handles so the GPU's logical channel index directly selects
+  // the same proxy/channel pair as the historical compile-time remapping.
+  for (int channel = 0; channel < channels_per_proxy; ++channel) {
+    for (int thread = 0; thread < num_proxy_threads; ++thread) {
+      topology.addrs.push_back(per_proxy_addrs[thread][channel]);
+    }
+  }
+  return topology;
 }
 
 bool is_sm90_compiled() {
@@ -381,8 +425,10 @@ class Buffer {
                                                     &greatest_priority));
         CUDA_CHECK(cudaStreamCreateWithPriority(
             &comm_stream, cudaStreamNonBlocking, greatest_priority));
-        auto host_addrs = collect_d2h_channel_addrs_for_device(
+        auto topology = collect_d2h_channel_addrs_for_device(
             device_index, low_latency_mode);
+        auto const& host_addrs = topology.addrs;
+        num_proxy_threads = topology.num_proxy_threads;
         num_d2h_channel_addrs = static_cast<int>(host_addrs.size());
         if (num_d2h_channel_addrs > 0) {
           CUDA_CHECK(cudaMallocManaged(
@@ -1017,7 +1063,7 @@ class Buffer {
         comm_stream,
         config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
         num_nvl_bytes, low_latency_mode, d_handles, num_d2h_channel_addrs,
-        atomic_buffer_ptr);
+        num_proxy_threads, atomic_buffer_ptr);
 
     int num_recv_tokens = -1;
     int num_rdma_recv_tokens = -1;
@@ -1110,7 +1156,7 @@ class Buffer {
           config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4),
                                            num_ranks),
           num_nvl_bytes, true, low_latency_mode, d_handles,
-          num_d2h_channel_addrs, atomic_buffer_ptr);
+          num_d2h_channel_addrs, num_proxy_threads, atomic_buffer_ptr);
     } else {
       EP_HOST_ASSERT(recv_src_meta_ptr != 0);
       EP_HOST_ASSERT(send_rdma_head_ptr != 0);
@@ -1220,7 +1266,7 @@ class Buffer {
         comm_stream,
         config.get_rdma_buffer_size_hint(hidden_int4 * sizeof(int4), num_ranks),
         num_nvl_bytes, false, low_latency_mode, d_handles,
-        num_d2h_channel_addrs, atomic_buffer_ptr);
+        num_d2h_channel_addrs, num_proxy_threads, atomic_buffer_ptr);
 
     void* bias_ptrs[2] = {
         bias_0_ptr == 0 ? nullptr : reinterpret_cast<void*>(bias_0_ptr),
@@ -1768,6 +1814,7 @@ class Buffer {
   bool destroyed = false;
 
   // Ring buffers
+  int num_proxy_threads{0};
   int num_d2h_channel_addrs{0};
   d2hq::D2HHandle* d_handle_objs{nullptr};
   uint64_t* d_handles{nullptr};
@@ -1840,7 +1887,17 @@ NB_MODULE(ep, m) {
           std::abort();
         }
         bool ll = proxy_low_latency_mode(proxies.front());
-        // All proxies in a single registration must share the same mode.
+        int const expected_threads =
+            nb::cast<int>(proxies.front().attr("num_proxy_threads"));
+        int const expected_channels =
+            nb::cast<int>(proxies.front().attr("channels_per_proxy"));
+        if (static_cast<int>(proxies.size()) != expected_threads) {
+          throw std::invalid_argument(
+              "register_proxies: proxy count does not match "
+              "num_proxy_threads");
+        }
+        std::vector<bool> seen_thread_idx(expected_threads, false);
+        // All proxies in a single registration must share one topology.
         for (auto const& p : proxies) {
           if (proxy_low_latency_mode(p) != ll) {
             fprintf(stderr,
@@ -1848,6 +1905,27 @@ NB_MODULE(ep, m) {
                     device_index);
             std::abort();
           }
+          int const thread_idx = nb::cast<int>(p.attr("thread_idx"));
+          if (nb::cast<int>(p.attr("num_proxy_threads")) != expected_threads ||
+              nb::cast<int>(p.attr("channels_per_proxy")) !=
+                  expected_channels ||
+              thread_idx < 0 || thread_idx >= expected_threads ||
+              seen_thread_idx[thread_idx]) {
+            throw std::invalid_argument(
+                "register_proxies: inconsistent proxy topology");
+          }
+          seen_thread_idx[thread_idx] = true;
+        }
+        auto other_mode =
+            uccl::g_proxies_by_dev.find({device_index, !ll});
+        if (other_mode != uccl::g_proxies_by_dev.end() &&
+            !other_mode->second.empty() &&
+            nb::cast<int>(
+                other_mode->second.front().attr("num_proxy_threads")) !=
+                expected_threads) {
+          throw std::invalid_argument(
+              "register_proxies: coexisting modes must use the same "
+              "num_proxy_threads");
         }
         auto& vec = uccl::g_proxies_by_dev[{device_index, ll}];
         if (!vec.empty()) {
@@ -2392,6 +2470,7 @@ NB_MODULE(ep, m) {
   });
   m.def("is_sm90_compiled", is_sm90_compiled);
   m.def("get_num_proxy_threads", []() { return kNumProxyThs; });
+  m.def("get_channels_per_proxy", []() { return kChannelPerProxy; });
   m.def(
       "stream_query",
       [](uintptr_t stream_ptr) {
@@ -2411,7 +2490,7 @@ NB_MODULE(ep, m) {
   nb::class_<Stats>(m, "Stats");
   nb::class_<UcclProxy>(m, "Proxy")
       .def(nb::init<int, uintptr_t, size_t, int, int, int, int, int, int, bool,
-                    bool, bool, int, int, int, bool>(),
+                    bool, bool, int, int, int, bool, int, int>(),
            nb::arg("thread_idx"), nb::arg("gpu_buffer_addr"),
            nb::arg("total_size"), nb::arg("rank") = 0, nb::arg("node_idx") = -1,
            nb::arg("local_rank") = 0, nb::arg("num_experts") = -1,
@@ -2419,7 +2498,10 @@ NB_MODULE(ep, m) {
            nb::arg("use_normal_mode") = false, nb::arg("is_intranode") = false,
            nb::arg("gpu_buffer_is_host_allocated") = false,
            nb::arg("barrier_local_rank") = -1, nb::arg("device_index") = -1,
-           nb::arg("nic_local_rank") = -1, nb::arg("allow_same_ip_rdma") = false)
+           nb::arg("nic_local_rank") = -1,
+           nb::arg("allow_same_ip_rdma") = false,
+           nb::arg("num_proxy_threads") = kNumProxyThs,
+           nb::arg("channels_per_proxy") = kChannelPerProxy)
       .def("start_sender", &UcclProxy::start_sender)
       .def("start_remote", &UcclProxy::start_remote)
       .def("start_local", &UcclProxy::start_local)
@@ -2436,6 +2518,8 @@ NB_MODULE(ep, m) {
       .def("get_d2h_channel_addrs", &UcclProxy::get_d2h_channel_addrs)
       .def("use_normal_mode", &UcclProxy::use_normal_mode)
       .def_prop_ro("thread_idx", &UcclProxy::thread_idx)
+      .def_prop_ro("num_proxy_threads", &UcclProxy::num_proxy_threads)
+      .def_prop_ro("channels_per_proxy", &UcclProxy::channels_per_proxy)
       .def_prop_ro("gpu_buffer_addr", &UcclProxy::gpu_buffer_addr)
       .def("avg_rdma_write_us", &UcclProxy::avg_rdma_write_us)
       .def("avg_wr_latency_us", &UcclProxy::avg_wr_latency_us)
@@ -2457,15 +2541,19 @@ NB_MODULE(ep, m) {
 
                   // Handle listen_ports array (always present)
                   auto ports = nb::cast<nb::list>(d["listen_ports"]);
+                  if (nb::len(ports) != self.num_proxy_threads()) {
+                    throw std::invalid_argument(
+                        "Peer listen_ports count must match "
+                        "num_proxy_threads");
+                  }
                   size_t port_count =
                       std::min(static_cast<size_t>(nb::len(ports)),
-                               static_cast<size_t>(kNumProxyThs));
+                               static_cast<size_t>(kMaxNumProxyThs));
                   for (size_t i = 0; i < port_count; ++i) {
                     pm.listen_ports[i] = nb::cast<int>(ports[i]);
                   }
-                  // Initialize remaining ports to 0 if fewer than kNumProxyThs
-                  // provided
-                  for (size_t i = port_count; i < kNumProxyThs; ++i) {
+                  // Initialize remaining fixed-capacity port slots.
+                  for (size_t i = port_count; i < kMaxNumProxyThs; ++i) {
                     pm.listen_ports[i] = 0;
                   }
 
@@ -2487,14 +2575,17 @@ NB_MODULE(ep, m) {
 
               // Handle listen_ports array (always present)
               auto ports = nb::cast<nb::list>(d["listen_ports"]);
+              if (nb::len(ports) != self.num_proxy_threads()) {
+                throw std::invalid_argument(
+                    "Peer listen_ports count must match num_proxy_threads");
+              }
               size_t port_count = std::min(static_cast<size_t>(nb::len(ports)),
-                                           static_cast<size_t>(kNumProxyThs));
+                                           static_cast<size_t>(kMaxNumProxyThs));
               for (size_t i = 0; i < port_count; ++i) {
                 pm.listen_ports[i] = nb::cast<int>(ports[i]);
               }
-              // Initialize remaining ports to 0 if fewer than kNumProxyThs
-              // provided
-              for (size_t i = port_count; i < kNumProxyThs; ++i) {
+              // Initialize remaining fixed-capacity port slots.
+              for (size_t i = port_count; i < kMaxNumProxyThs; ++i) {
                 pm.listen_ports[i] = 0;
               }
 
@@ -2595,13 +2686,12 @@ NB_MODULE(ep, m) {
                  auto ports = nb::cast<nb::list>(d["listen_ports"]);
                  size_t port_count =
                      std::min(static_cast<size_t>(nb::len(ports)),
-                              static_cast<size_t>(kNumProxyThs));
+                              static_cast<size_t>(kMaxNumProxyThs));
                  for (size_t i = 0; i < port_count; ++i) {
                    pm.listen_ports[i] = nb::cast<int>(ports[i]);
                  }
-                 // Initialize remaining ports to 0 if fewer than kNumProxyThs
-                 // provided
-                 for (size_t i = port_count; i < kNumProxyThs; ++i) {
+                 // Initialize remaining fixed-capacity port slots.
+                 for (size_t i = port_count; i < kMaxNumProxyThs; ++i) {
                    pm.listen_ports[i] = 0;
                  }
 

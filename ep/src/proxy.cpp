@@ -167,12 +167,14 @@ void Proxy::pin_thread_to_cpu_wrapper() {
     // TODO(MaoZiming): improves pinning.
     // Offset LL-mode proxies onto a separate CPU range so a high-throughput
     // Buffer and an LL-mode Buffer running in the same process don't fight
-    // for the same cores. Range size = kNumProxyThs * UCCL_MAX_LOCAL_RANKS.
+    // for the same cores.
     int const mode_offset =
-        cfg_.use_normal_mode ? 0 : (kNumProxyThs * UCCL_MAX_LOCAL_RANKS);
+        cfg_.use_normal_mode
+            ? 0
+            : (cfg_.num_proxy_threads * UCCL_MAX_LOCAL_RANKS);
     int const cpu_local_rank = cfg_.nic_local_rank;
     pin_thread_to_cpu(mode_offset + cfg_.thread_idx +
-                      cpu_local_rank * kNumProxyThs);
+                      cpu_local_rank * cfg_.num_proxy_threads);
     int cpu = sched_getcpu();
     if (cpu == -1) {
       perror("sched_getcpu");
@@ -191,7 +193,7 @@ void Proxy::pin_thread_to_numa_wrapper() {
     assert(ctx_.numa_node != -1);
     int const cpu_local_rank = cfg_.nic_local_rank;
     pin_thread_unique(ctx_.numa_node, cpu_local_rank, cfg_.thread_idx,
-                      kNumProxyThs);
+                      cfg_.num_proxy_threads);
 
     // Get the actual CPU this thread is running on
     int cpu = sched_getcpu();
@@ -658,7 +660,7 @@ void Proxy::init_remote() {
   remote_reg_ack_buf(ctx_ptr->pd, ring.ack_buf, ring.ack_mr);
   ring.ack_qp = ctx_ptr->ack_qp;
 #ifndef EFA
-  post_receive_buffer_for_imm(*ctx_ptr);
+  post_receive_buffer_for_imm(*ctx_ptr, cfg_.num_proxy_threads);
 #endif
 }
 
@@ -719,7 +721,7 @@ void Proxy::run_dual() {
     remote_reg_ack_buf(ctx_ptr->pd, ring.ack_buf, ring.ack_mr);
     ring.ack_qp = ctx_ptr->ack_qp;
 #ifndef EFA
-    post_receive_buffer_for_imm(*ctx_ptr);
+    post_receive_buffer_for_imm(*ctx_ptr, cfg_.num_proxy_threads);
 #endif
   }
   uint64_t my_tail = 0;
@@ -841,7 +843,8 @@ void Proxy::post_gpu_command(uint64_t& my_tail, size_t& seen) {
     size_t kMaxInflight = cfg_.use_normal_mode ? get_max_inflight_normal()
                                                : get_max_inflight_low_latency();
     size_t budget = (kMaxInflight > pending) ? (kMaxInflight - pending) : 0;
-    size_t max_inflight_bytes = get_max_inflight_bytes() / kNumProxyThs;
+    size_t max_inflight_bytes =
+        get_max_inflight_bytes() / cfg_.num_proxy_threads;
 
     // Pop commands from the FIFO until the budget is reached or the max
     // inflight bytes is reached.

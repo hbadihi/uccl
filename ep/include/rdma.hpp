@@ -41,7 +41,7 @@ struct RDMAConnectionInfo {
 
   // #ifdef EFA
   uint32_t num_rings;
-  uint32_t data_qp_num[kChannelPerProxy];
+  uint32_t data_qp_num[kMaxChannelPerProxy];
   // #endif
 
 #ifdef USE_LIBFABRIC_CXI
@@ -340,7 +340,7 @@ void setup_rdma(void* gpu_buffer, size_t size, RDMAConnectionInfo* local_info,
                 int rank);
 
 // Post an RDMA write
-void post_receive_buffer_for_imm(ProxyCtx& S);
+void post_receive_buffer_for_imm(ProxyCtx& S, int num_proxy_threads);
 
 void recv_connection_info_as_server(int my_rank, int* actual_peer,
                                     int listen_fd,

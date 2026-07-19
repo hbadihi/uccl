@@ -85,6 +85,8 @@ class Buffer:
         explicitly_destroy: bool = False,
         is_intranode: Optional[bool] = None,
         allow_same_ip_rdma: bool = False,
+        num_proxy_threads: Optional[int] = None,
+        channels_per_proxy: Optional[int] = None,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -108,6 +110,8 @@ class Buffer:
                 process-group topology automatically. Explicit `True` is rejected when the group spans multiple nodes.
             allow_same_ip_rdma: whether the RDMA proxy may connect to peers sharing the same IP
                 (used with `--disable-ll-nvlink` to force CX-7 for local ranks).
+            num_proxy_threads: number of CPU proxy threads per rank. `None` uses the compiled default.
+            channels_per_proxy: number of GPU submission channels per proxy. `None` uses the compiled default.
         """
         self.allow_nvlink_for_low_latency_mode = allow_nvlink_for_low_latency_mode
         if "LOCAL_RANK" in os.environ:
@@ -165,6 +169,8 @@ class Buffer:
             is_intranode=is_intranode,
             rdma_buffer_is_host_allocated=rdma_buffer_is_host_allocated,
             allow_same_ip_rdma=allow_same_ip_rdma,
+            num_proxy_threads=num_proxy_threads,
+            channels_per_proxy=channels_per_proxy,
         )
         check_nvlink_connections(group)
 

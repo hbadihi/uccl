@@ -531,6 +531,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         allow_mnnvl=args.allow_mnnvl,
         is_intranode=False if args.disable_ll_nvlink else None,
         allow_same_ip_rdma=args.disable_ll_nvlink,
+        num_proxy_threads=args.num_proxy_threads,
+        channels_per_proxy=args.channels_per_proxy,
     )
 
     for seed in range(int(1e9)):
@@ -662,6 +664,20 @@ if __name__ == "__main__":
             "Force low-latency local ranks onto the RDMA proxy path (CX-7) "
             "instead of CUDA IPC/NVLink"
         ),
+    )
+    parser.add_argument(
+        "--num-proxy-threads",
+        type=int,
+        choices=(1, 2, 4, 8, 16),
+        default=4,
+        help="Number of CPU proxy threads per rank (default: 4)",
+    )
+    parser.add_argument(
+        "--channels-per-proxy",
+        type=int,
+        choices=(2, 4, 8, 16),
+        default=8,
+        help="Number of GPU submission channels per proxy thread (default: 8)",
     )
     parser.add_argument(
         "--use-logfmt", action="store_true", help="Whether to test LogFMT combine"
