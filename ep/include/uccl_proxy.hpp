@@ -18,7 +18,7 @@ class UcclProxy {
             bool is_intranode = false,
             bool gpu_buffer_is_host_allocated = false,
             int barrier_local_rank = -1, int device_index = -1,
-            int nic_local_rank = -1);
+            int nic_local_rank = -1, bool allow_same_ip_rdma = false);
   ~UcclProxy();
 
   void start_sender();

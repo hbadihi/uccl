@@ -84,6 +84,7 @@ class Buffer:
         allow_mnnvl: bool = False,
         explicitly_destroy: bool = False,
         is_intranode: Optional[bool] = None,
+        allow_same_ip_rdma: bool = False,
     ) -> None:
         """
         Initialize the communication buffer.
@@ -105,7 +106,10 @@ class Buffer:
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
             is_intranode: whether to force intranode-only proxy mode. If set to `None`, infer it from the
                 process-group topology automatically. Explicit `True` is rejected when the group spans multiple nodes.
+            allow_same_ip_rdma: whether the RDMA proxy may connect to peers sharing the same IP
+                (used with `--disable-ll-nvlink` to force CX-7 for local ranks).
         """
+        self.allow_nvlink_for_low_latency_mode = allow_nvlink_for_low_latency_mode
         if "LOCAL_RANK" in os.environ:
             device_index = int(os.environ["LOCAL_RANK"])
         else:
@@ -160,6 +164,7 @@ class Buffer:
             use_normal_mode=not low_latency_mode,
             is_intranode=is_intranode,
             rdma_buffer_is_host_allocated=rdma_buffer_is_host_allocated,
+            allow_same_ip_rdma=allow_same_ip_rdma,
         )
         check_nvlink_connections(group)
 
@@ -200,10 +205,15 @@ class Buffer:
         dist.all_gather_object(ipc_handles, local_ipc_handle, group)
 
         rdma_ipc_handles = [None] * self.group_size
-        # CUDA IPC only works with device memory; skip when using cudaHostAlloc.
+        # CUDA IPC only works with device memory; skip when using cudaHostAlloc
+        # or when NVLink/IPC is disabled for low-latency mode.
         local_rdma_ipc_handle = (
             self.runtime.get_local_rdma_ipc_handle()
-            if self.num_rdma_bytes > 0 and not rdma_buffer_is_host_allocated
+            if (
+                self.num_rdma_bytes > 0
+                and not rdma_buffer_is_host_allocated
+                and self.allow_nvlink_for_low_latency_mode
+            )
             else None
         )
         dist.all_gather_object(rdma_ipc_handles, local_rdma_ipc_handle, group)

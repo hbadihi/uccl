@@ -134,7 +134,9 @@ uint64_t Proxy::completed_wr() const { return completion_count_; }
 bool Proxy::use_cxi_transport() const { return use_cxi_transport_; }
 
 bool Proxy::should_connect_peer(int peer) const {
-  return peer != cfg_.rank && peers_[peer].ip != peers_[cfg_.rank].ip &&
+  return peer != cfg_.rank &&
+         (cfg_.allow_same_ip_rdma ||
+          peers_[peer].ip != peers_[cfg_.rank].ip) &&
          is_normal_mode_remote_peer(cfg_, cfg_.rank, peer);
 }
 
@@ -702,7 +704,10 @@ void Proxy::run_dual() {
   init_common();
   for (int peer = 0; peer < (int)ctxs_for_all_ranks_.size(); ++peer) {
     if (peer == cfg_.rank) continue;
-    if (peers_[peer].ip == peers_[cfg_.rank].ip) continue;
+    if (!cfg_.allow_same_ip_rdma &&
+        peers_[peer].ip == peers_[cfg_.rank].ip) {
+      continue;
+    }
     if (!is_normal_mode_remote_peer(cfg_, cfg_.rank, peer)) continue;
     auto& ctx_ptr = ctxs_for_all_ranks_[peer];
     if (!ctx_ptr) continue;
@@ -931,7 +936,8 @@ void Proxy::post_gpu_command(uint64_t& my_tail, size_t& seen) {
           cudaDeviceSynchronize();
           std::abort();
         }
-        if (peers_[cmd_entry.dst_rank].ip == peers_[cfg_.rank].ip) {
+        if (peers_[cmd_entry.dst_rank].ip == peers_[cfg_.rank].ip &&
+            !cfg_.allow_same_ip_rdma) {
           fprintf(
               stderr,
               "[ERROR] Intra-node command!, cmd.dst_rank: %d, cfg_.rank: %d, "

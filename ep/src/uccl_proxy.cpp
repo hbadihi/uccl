@@ -16,7 +16,8 @@ UcclProxy::UcclProxy(int thread_idx, uintptr_t gpu_buffer_addr,
                      int num_experts, int num_ranks, int num_nodes,
                      bool use_normal_mode, bool is_intranode,
                      bool gpu_buffer_is_host_allocated, int barrier_local_rank,
-                     int device_index, int nic_local_rank)
+                     int device_index, int nic_local_rank,
+                     bool allow_same_ip_rdma)
     : thread_{},
       mode_{Mode::None},
       running_{false},
@@ -59,6 +60,7 @@ UcclProxy::UcclProxy(int thread_idx, uintptr_t gpu_buffer_addr,
   cfg.num_nodes = num_nodes;
   cfg.use_normal_mode = use_normal_mode;
   cfg.is_intranode = is_intranode;
+  cfg.allow_same_ip_rdma = allow_same_ip_rdma;
   cfg.free_buffer_with_cuda_free_host = gpu_buffer_is_host_allocated;
   proxy_ = std::make_unique<Proxy>(cfg);
   local_rank_ = local_rank;

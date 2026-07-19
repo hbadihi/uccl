@@ -481,9 +481,13 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         num_rdma_bytes=num_rdma_bytes,
         low_latency_mode=True,
         num_qps_per_rank=num_experts // num_ranks,
-        allow_nvlink_for_low_latency_mode=not args.disable_nvlink,
+        allow_nvlink_for_low_latency_mode=not (
+            args.disable_nvlink or args.disable_ll_nvlink
+        ),
         explicitly_destroy=True,
         allow_mnnvl=args.allow_mnnvl,
+        is_intranode=False if args.disable_ll_nvlink else None,
+        allow_same_ip_rdma=args.disable_ll_nvlink,
     )
 
     for seed in range(int(1e9)):
@@ -605,6 +609,14 @@ if __name__ == "__main__":
         "--disable-nvlink",
         action="store_true",
         help="Whether to disable NVLink for testing",
+    )
+    parser.add_argument(
+        "--disable-ll-nvlink",
+        action="store_true",
+        help=(
+            "Force low-latency local ranks onto the RDMA proxy path (CX-7) "
+            "instead of CUDA IPC/NVLink"
+        ),
     )
     parser.add_argument(
         "--use-logfmt", action="store_true", help="Whether to test LogFMT combine"

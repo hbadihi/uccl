@@ -23,14 +23,23 @@ get_cuda_version() {
     fi
 }
 
-# Use `uv pip install` in uv-created virtualenvs (pyvenv.cfg marks them); otherwise plain pip.
+# Use `uv pip install` in uv-created virtualenvs (pyvenv.cfg marks them); otherwise pip3.
+# --break-system-packages is required for system Python in containers (PEP 668), when pip supports it.
+PIP=pip3
+command -v pip3 &> /dev/null || PIP=pip
+
+PIP_BREAK_SYSTEM_PACKAGES=()
+if "$PIP" install --help 2>/dev/null | grep -q -- '--break-system-packages'; then
+    PIP_BREAK_SYSTEM_PACKAGES=(--break-system-packages)
+fi
+
 pip_install() {
     if command -v uv &> /dev/null && [[ -n "${VIRTUAL_ENV:-}" ]] &&
         [[ -f "${VIRTUAL_ENV}/pyvenv.cfg" ]] &&
         grep -qE '^uv[[:space:]]*=' "${VIRTUAL_ENV}/pyvenv.cfg" 2> /dev/null; then
         uv pip install "$@"
     else
-        pip install "$@"
+        "$PIP" install "${PIP_BREAK_SYSTEM_PACKAGES[@]}" "$@"
     fi
 }
 

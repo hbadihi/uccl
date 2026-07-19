@@ -519,7 +519,20 @@ LOW_LATENCY_DISPATCH_RECV:
 #endif
     if (sub_warp_id == 1 and lane_id == 0) {
       auto start_time = clock64();
-      while ((src_rank / max_nvl_peers == rank / max_nvl_peers) &&
+      // Match the send path: wait on IPC only when a P2P mapping exists.
+      // With --disable-ll-nvlink, same-node peers have no RDMA IPC handles and
+      // send via CX-7 into rdma_recv_count_internode; topology alone would hang
+      // waiting forever on the unused IPC counter.
+      auto const src_count_ptr = reinterpret_cast<uint64_t>(
+          rdma_recv_count + local_expert_idx * num_ranks + src_rank);
+      auto const src_p2p_ptr =
+          ipc_rdma_base_ptrs
+              ? uccl::get_ipc_p2p_ptr(src_count_ptr, ipc_rdma_base_ptrs, rank,
+                                      src_rank, max_nvl_peers, 0)
+              : 0;
+      bool const use_ipc = src_p2p_ptr != 0;
+
+      while (use_ipc &&
              (num_recv_tokens_ipc = ld_acquire_sys_global<kUseAggressiveAtomic>(
                   rdma_recv_count + local_expert_idx * num_ranks + src_rank)) ==
                  0)
@@ -529,7 +542,7 @@ LOW_LATENCY_DISPATCH_RECV:
         ;
 #endif
 
-      while ((src_rank / max_nvl_peers != rank / max_nvl_peers) &&
+      while ((!use_ipc) &&
              (num_recv_tokens_internode =
                   static_cast<int>(ld_acquire_sys_global<kUseAggressiveAtomic>(
                       reinterpret_cast<uint64_t const*>(
@@ -541,24 +554,23 @@ LOW_LATENCY_DISPATCH_RECV:
         ;
 #endif
 
-      if (src_rank / max_nvl_peers == rank / max_nvl_peers) {
+      if (use_ipc) {
         if (ld_acquire_sys_global<kUseAggressiveAtomic>(
                 reinterpret_cast<uint64_t const*>(rdma_recv_count_internode +
                                                   local_expert_idx * num_ranks +
                                                   src_rank)) != 0) {
           printf(
-              "Same node but rdma_recv_count_internode is not zero! src_rank: "
+              "IPC peer but rdma_recv_count_internode is not zero! src_rank: "
               "%d, rank: %d, max_nvl_peers: %d\n",
               src_rank, rank, max_nvl_peers);
           EP_DEVICE_ASSERT(false);
         }
-      }
-      if (src_rank / max_nvl_peers != rank / max_nvl_peers) {
+      } else {
         if (ld_acquire_sys_global<kUseAggressiveAtomic>(
                 rdma_recv_count + local_expert_idx * num_ranks + src_rank) !=
             0) {
           printf(
-              "Different node but rdma_recv_count is not zero! src_rank: %d, "
+              "RDMA peer but rdma_recv_count is not zero! src_rank: %d, "
               "rank: %d, max_nvl_peers: %d\n",
               src_rank, rank, max_nvl_peers);
           EP_DEVICE_ASSERT(false);
@@ -1104,16 +1116,26 @@ LOW_LATENCY_COMBINE_RECV:
     if (sub_warp_id == 0 and lane_id == 0) {
       auto const src_rank = responsible_expert_idx / num_local_experts;
       auto start_time = clock64();
-      while ((src_rank / max_nvl_peers == rank / max_nvl_peers) &&
-             ld_acquire_sys_global<kUseAggressiveAtomic>(
-                 rdma_recv_flag + responsible_expert_idx) == 0)
+      // Match the send path / dispatch recv: key off IPC availability, not
+      // topology alone (needed for --disable-ll-nvlink / forced CX-7).
+      auto const src_flag_ptr =
+          reinterpret_cast<uint64_t>(rdma_recv_flag + responsible_expert_idx);
+      auto const src_p2p_ptr =
+          ipc_rdma_base_ptrs
+              ? uccl::get_ipc_p2p_ptr(src_flag_ptr, ipc_rdma_base_ptrs, rank,
+                                      src_rank, max_nvl_peers, 0)
+              : 0;
+      bool const use_ipc = src_p2p_ptr != 0;
+
+      while (use_ipc && ld_acquire_sys_global<kUseAggressiveAtomic>(
+                            rdma_recv_flag + responsible_expert_idx) == 0)
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
         __builtin_amdgcn_s_sleep(1);
 #else
         ;
 #endif
 
-      while ((src_rank / max_nvl_peers != rank / max_nvl_peers) &&
+      while ((!use_ipc) &&
              ld_acquire_sys_global<kUseAggressiveAtomic>(
                  reinterpret_cast<uint64_t const*>(
                      rdma_recv_flag_internode + responsible_expert_idx)) == 0)
@@ -1123,22 +1145,21 @@ LOW_LATENCY_COMBINE_RECV:
         ;
 #endif
 
-      if (src_rank / max_nvl_peers == rank / max_nvl_peers) {
+      if (use_ipc) {
         if (ld_acquire_sys_global<kUseAggressiveAtomic>(
                 reinterpret_cast<uint64_t const*>(
                     rdma_recv_flag_internode + responsible_expert_idx)) != 0) {
           printf(
-              "Same node but rdma_recv_flag_internode is not zero! src_rank: "
+              "IPC peer but rdma_recv_flag_internode is not zero! src_rank: "
               "%d, rank: %d, max_nvl_peers: %d\n",
               src_rank, rank, max_nvl_peers);
           EP_DEVICE_ASSERT(false);
         }
-      }
-      if (src_rank / max_nvl_peers != rank / max_nvl_peers) {
+      } else {
         if (ld_acquire_sys_global<kUseAggressiveAtomic>(
                 rdma_recv_flag + responsible_expert_idx) != 0) {
           printf(
-              "Different node but rdma_recv_flag is not zero! src_rank: %d, "
+              "RDMA peer but rdma_recv_flag is not zero! src_rank: %d, "
               "rank: %d, max_nvl_peers: %d\n",
               src_rank, rank, max_nvl_peers);
           EP_DEVICE_ASSERT(false);

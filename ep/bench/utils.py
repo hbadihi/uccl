@@ -594,6 +594,7 @@ def initialize_uccl(
     is_intranode: Optional[bool] = None,
     use_normal_mode=False,
     rdma_buffer_is_host_allocated=False,
+    allow_same_ip_rdma=False,
 ):
     # Only sweep barriers belonging to OUR mode so we don't stomp on a
     # coexisting Buffer of the other mode in the same process. The C++
@@ -641,6 +642,7 @@ def initialize_uccl(
             barrier_local_rank=node_local_rank,
             device_index=local_rank,
             nic_local_rank=nic_local_rank,
+            allow_same_ip_rdma=allow_same_ip_rdma,
         )
         proxies.append(proxy)
 
